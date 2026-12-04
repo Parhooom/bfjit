@@ -7,17 +7,17 @@ import (
 	"strings"
 )
 
-type OpKind string
+type OpKind byte
 
 const (
-	OP_INC          = "+"
-	OP_DEC          = "-"
-	OP_LEFT         = "<"
-	OP_RIGHT        = ">"
-	OP_INPUT        = ","
-	OP_OUTPUT       = "."
-	OP_JMPIFZERO    = "["
-	OP_JMPIFNONZERO = "]"
+	OP_INC          = '+'
+	OP_DEC          = '-'
+	OP_LEFT         = '<'
+	OP_RIGHT        = '>'
+	OP_INPUT        = ','
+	OP_OUTPUT       = '.'
+	OP_JMPIFZERO    = '['
+	OP_JMPIFNONZERO = ']'
 )
 
 type Op struct {
@@ -199,6 +199,6 @@ func main() {
 	}
 
 	// for i, v := range ops {
-	// 	fmt.Printf("%d: %s (%d)\n", i, v.Kind, v.Operand)
+	// 	fmt.Printf("%d: %c (%d)\n", i, v.Kind, v.Operand)
 	// }
 }
