@@ -2,9 +2,12 @@ package main
 
 import (
 	"bufio"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"strings"
+	"syscall"
+	"unsafe"
 )
 
 type OpKind byte
@@ -22,13 +25,17 @@ const (
 
 type Op struct {
 	Kind    OpKind
-	Operand uint
+	Operand int
 }
 
 type Lexer struct {
 	Reader *bufio.Reader
-	Pos    uint
+	Pos    int
 }
+
+type run func(uintptr)
+
+const JIT_MEMORY_CAP = 30_000
 
 func isBfCmd(c byte) bool {
 	return strings.Contains("+-<>,.[]", string(c))
@@ -50,11 +57,6 @@ func (l *Lexer) next() byte {
 	return b
 }
 
-type Memory struct {
-	Items []byte
-	Head  uint
-}
-
 func main() {
 	args := os.Args
 
@@ -73,14 +75,14 @@ func main() {
 
 	reader := bufio.NewReader(f)
 	l := Lexer{Reader: reader, Pos: 0}
-	stack := make([]uint, 0, 10)
+	stack := make([]int, 0, 10)
 	ops := make([]Op, 0, 10)
 
 	c := l.next()
 	for c != 0 {
 		switch c {
 		case '+', '-', '<', '>', ',', '.':
-			count := uint(1)
+			count := 1
 			s := l.next()
 
 			for s == c {
@@ -97,7 +99,7 @@ func main() {
 			c = s
 
 		case '[':
-			addr := uint(len(ops))
+			addr := len(ops)
 
 			op := Op{
 				Kind:    OpKind(c),
@@ -111,7 +113,7 @@ func main() {
 
 		case ']':
 			if len(stack) == 0 {
-				fmt.Fprintf(os.Stderr, "%s [%d]: ERROR: Unbalanced loop\n", args[0], l.Pos)
+				fmt.Fprintf(os.Stderr, "%s [%d]: ERROR: Unbalanced loop\n", args[1], l.Pos)
 				os.Exit(1)
 			}
 
@@ -124,81 +126,186 @@ func main() {
 			}
 
 			ops = append(ops, op)
-			ops[addr].Operand = uint(len(ops))
+			ops[addr].Operand = len(ops)
 
 			c = l.next()
-
-		default:
-		}
-	}
-
-	memory := Memory{
-		Items: make([]byte, 0, 10),
-		Head:  0,
-	}
-
-	memory.Items = append(memory.Items, 0)
-
-	ip := uint(0)
-
-	for ip < uint(len(ops)) {
-		op := ops[ip]
-
-		switch ops[ip].Kind {
-		case OP_INC:
-			memory.Items[memory.Head] += byte(op.Operand)
-			ip += 1
-
-		case OP_DEC:
-			memory.Items[memory.Head] -= byte(op.Operand)
-			ip += 1
-
-		case OP_LEFT:
-			if memory.Head < op.Operand {
-				fmt.Fprintf(os.Stderr, "RUNTIME ERROR: Memory underflow\n")
-				os.Exit(1)
-			}
-			memory.Head -= op.Operand
-
-			ip += 1
-
-		case OP_RIGHT:
-			memory.Head += op.Operand
-
-			for memory.Head >= uint(len(memory.Items)) {
-				memory.Items = append(memory.Items, 0)
-			}
-
-			ip += 1
-
-		case OP_INPUT:
-			fmt.Fprintf(os.Stderr, "TODO: input is not implemented\n")
-			os.Exit(1)
-
-		case OP_OUTPUT:
-			for i := uint(0); i < op.Operand; i += 1 {
-				fmt.Printf("%c", memory.Items[memory.Head])
-			}
-
-			ip += 1
-
-		case OP_JMPIFZERO:
-			if memory.Items[memory.Head] == 0 {
-				ip = op.Operand
-			} else {
-				ip += 1
-			}
-
-		case OP_JMPIFNONZERO:
-			if memory.Items[memory.Head] != 0 {
-				ip = op.Operand
-			} else {
-				ip += 1
-			}
 		}
 	}
 
 	// for i, v := range ops {
 	// 	fmt.Printf("%d: %c (%d)\n", i, v.Kind, v.Operand)
 	// }
+
+	// interpret(ops)
+	data := jitCompile(ops)
+
+	code, err := syscall.Mmap(
+		-1,
+		0,
+		len(data),
+		syscall.PROT_EXEC|syscall.PROT_READ|syscall.PROT_WRITE,
+		syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS,
+	)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Could not allocate executable memory: %s\n", err.Error())
+		os.Exit(1)
+	}
+	defer syscall.Munmap(code)
+
+	copy(code, data)
+
+	memory := make([]byte, JIT_MEMORY_CAP)
+
+	codeAddr := unsafe.Pointer(&code[0])
+	funcVal := unsafe.Pointer(&codeAddr)
+
+	fn := *(*run)(unsafe.Pointer(&funcVal))
+	fn(uintptr(unsafe.Pointer(&memory[0])))
+
+	fmt.Println("hahahah")
+}
+
+type Backpatch struct {
+	SrcByteAddr int
+	DstOpIndex  int
+}
+
+func jitCompile(ops []Op) []byte {
+	code := make([]byte, 0, 10)
+	backpatches := make([]Backpatch, 0)
+	addrs := make([]int, 0)
+
+	code = append(code, 0x49, 0x89, 0xc4) // mov r12, rax
+
+	for _, op := range ops {
+		addrs = append(addrs, len(code))
+
+		switch op.Kind {
+		case OP_INC:
+			code = append(code, []byte{0x41, 0x80, 0x04, 0x24, byte(op.Operand)}...) // add byte [r12], <operand>
+
+		case OP_DEC:
+			code = append(code, []byte{0x41, 0x80, 0x2c, 0x24, byte(op.Operand)}...) // sub byte [r12], <operand>
+
+		// TODO: range checks for OP_LEFT and OP_RIGHT
+		case OP_LEFT:
+			code = append(code, []byte{0x49, 0x83, 0xec, byte(op.Operand)}...) // sub r12, <operand>
+
+		case OP_RIGHT:
+			code = append(code, []byte{0x49, 0x83, 0xc4, byte(op.Operand)}...) // sub r12, <operand>
+
+		case OP_INPUT:
+			panic("TODO: input is not implemented")
+
+		case OP_OUTPUT:
+			for i := 0; i < op.Operand; i++ {
+				code = append(code, []byte{0x48, 0xc7, 0xc0, 0x01, 0x00, 0x00, 0x00}...) // mov rax, 1
+				code = append(code, []byte{0x48, 0xc7, 0xc7, 0x01, 0x00, 0x00, 0x00}...) // mov rdi, 1
+				code = append(code, []byte{0x4c, 0x89, 0xe6}...)                         // mov rsi, r12
+				code = append(code, []byte{0x48, 0xc7, 0xc2, 0x01, 0x00, 0x00, 0x00}...) // mov rdx, 1
+				code = append(code, []byte{0x0f, 0x05}...)                               // syscall
+			}
+
+		case OP_JMPIFZERO:
+			code = append(code, []byte{0x41, 0x80, 0x3c, 0x24, 0x00}...)       // cmp byte [r12], 0
+			code = append(code, []byte{0x0f, 0x84, 0x00, 0x00, 0x00, 0x00}...) // jz <operand>
+
+			bp := Backpatch{
+				SrcByteAddr: len(code),
+				DstOpIndex:  op.Operand,
+			}
+
+			backpatches = append(backpatches, bp)
+
+		case OP_JMPIFNONZERO:
+			code = append(code, []byte{0x41, 0x80, 0x3c, 0x24, 0x00}...)       // cmp byte [r12], 0
+			code = append(code, []byte{0x0f, 0x85, 0x00, 0x00, 0x00, 0x00}...) // jnz <operand>
+
+			bp := Backpatch{
+				SrcByteAddr: len(code),
+				DstOpIndex:  op.Operand,
+			}
+
+			backpatches = append(backpatches, bp)
+		}
+	}
+
+	addrs = append(addrs, len(code))
+	code = append(code, 0xc3) // ret
+
+	// for i := 0; i < len(backpatches); i++ {
+	// 	fmt.Printf("%d: src = %d, dst = %d\n", i, backpatches[i].SrcByteAddr, backpatches[i].DstOpIndex)
+	// }
+
+	for _, bp := range backpatches {
+		binary.LittleEndian.PutUint32(
+			code[bp.SrcByteAddr-4:bp.SrcByteAddr],
+			uint32(addrs[bp.DstOpIndex]-bp.SrcByteAddr),
+		)
+	}
+
+	return code
+}
+
+func interpret(ops []Op) {
+	memory := make([]byte, 1, 10)
+	memPtr := 0
+	opsPtr := 0
+
+	for opsPtr < len(ops) {
+		op := ops[opsPtr]
+
+		switch ops[opsPtr].Kind {
+		case OP_INC:
+			memory[memPtr] += byte(op.Operand)
+			opsPtr += 1
+
+		case OP_DEC:
+			memory[memPtr] -= byte(op.Operand)
+			opsPtr += 1
+
+		case OP_LEFT:
+			if memPtr < op.Operand {
+				fmt.Fprintf(os.Stderr, "RUNTIME ERROR: Memory underflow\n")
+				os.Exit(1)
+			}
+			memPtr -= op.Operand
+
+			opsPtr += 1
+
+		case OP_RIGHT:
+			memPtr += op.Operand
+
+			for memPtr >= len(memory) {
+				memory = append(memory, 0)
+			}
+
+			opsPtr += 1
+
+		case OP_INPUT:
+			fmt.Fprintf(os.Stderr, "TODO: input is not implemented\n")
+			os.Exit(1)
+
+		case OP_OUTPUT:
+			for i := 0; i < op.Operand; i += 1 {
+				fmt.Printf("%c", memory[memPtr])
+			}
+
+			opsPtr += 1
+
+		case OP_JMPIFZERO:
+			if memory[memPtr] == 0 {
+				opsPtr = op.Operand
+			} else {
+				opsPtr += 1
+			}
+
+		case OP_JMPIFNONZERO:
+			if memory[memPtr] != 0 {
+				opsPtr = op.Operand
+			} else {
+				opsPtr += 1
+			}
+		}
+	}
 }
