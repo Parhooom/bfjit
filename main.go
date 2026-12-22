@@ -66,7 +66,39 @@ func main() {
 		os.Exit(1)
 	}
 
-	f, err := os.Open(args[1])
+	ops := generateOps(args[1])
+
+	data := jitCompile(ops)
+	// interpret(ops)
+
+	code, err := syscall.Mmap(
+		-1,
+		0,
+		len(data),
+		syscall.PROT_EXEC|syscall.PROT_READ|syscall.PROT_WRITE,
+		syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS,
+	)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Could not allocate executable memory: %s\n", err.Error())
+		os.Exit(1)
+	}
+	defer syscall.Munmap(code)
+
+	copy(code, data)
+
+	memory := make([]byte, JIT_MEMORY_CAP)
+
+	codeAddr := unsafe.Pointer(&code[0])
+	funcVal := unsafe.Pointer(&codeAddr)
+
+	fn := *(*run)(unsafe.Pointer(&funcVal))
+	fn(uintptr(unsafe.Pointer(&memory[0])))
+
+	fmt.Println("hahahah")
+}
+
+func generateOps(program string) []Op {
+	f, err := os.Open(program)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR: %s\n", err.Error())
 		os.Exit(1)
@@ -113,7 +145,7 @@ func main() {
 
 		case ']':
 			if len(stack) == 0 {
-				fmt.Fprintf(os.Stderr, "%s [%d]: ERROR: Unbalanced loop\n", args[1], l.Pos)
+				fmt.Fprintf(os.Stderr, "%s [%d]: ERROR: Unbalanced loop\n", program, l.Pos)
 				os.Exit(1)
 			}
 
@@ -132,37 +164,7 @@ func main() {
 		}
 	}
 
-	// for i, v := range ops {
-	// 	fmt.Printf("%d: %c (%d)\n", i, v.Kind, v.Operand)
-	// }
-
-	// interpret(ops)
-	data := jitCompile(ops)
-
-	code, err := syscall.Mmap(
-		-1,
-		0,
-		len(data),
-		syscall.PROT_EXEC|syscall.PROT_READ|syscall.PROT_WRITE,
-		syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS,
-	)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Could not allocate executable memory: %s\n", err.Error())
-		os.Exit(1)
-	}
-	defer syscall.Munmap(code)
-
-	copy(code, data)
-
-	memory := make([]byte, JIT_MEMORY_CAP)
-
-	codeAddr := unsafe.Pointer(&code[0])
-	funcVal := unsafe.Pointer(&codeAddr)
-
-	fn := *(*run)(unsafe.Pointer(&funcVal))
-	fn(uintptr(unsafe.Pointer(&memory[0])))
-
-	fmt.Println("hahahah")
+	return ops
 }
 
 type Backpatch struct {
