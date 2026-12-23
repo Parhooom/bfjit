@@ -93,8 +93,6 @@ func main() {
 
 	fn := *(*run)(unsafe.Pointer(&funcVal))
 	fn(uintptr(unsafe.Pointer(&memory[0])))
-
-	fmt.Println("hahahah")
 }
 
 func generateOps(program string) []Op {
@@ -189,12 +187,19 @@ func jitCompile(ops []Op) []byte {
 		case OP_DEC:
 			code = append(code, []byte{0x41, 0x80, 0x2c, 0x24, byte(op.Operand)}...) // sub byte [r12], <operand>
 
-		// TODO: range checks for OP_LEFT and OP_RIGHT
 		case OP_LEFT:
-			code = append(code, []byte{0x49, 0x83, 0xec, byte(op.Operand)}...) // sub r12, <operand>
+			// sub r12, <operand>
+			code = append(code, 0x49, 0x81, 0xec)
+			code = binary.LittleEndian.AppendUint32(
+				code, uint32(op.Operand),
+			)
 
 		case OP_RIGHT:
-			code = append(code, []byte{0x49, 0x83, 0xc4, byte(op.Operand)}...) // sub r12, <operand>
+			// add r12, <operand>
+			code = append(code, 0x49, 0x81, 0xc4)
+			code = binary.LittleEndian.AppendUint32(
+				code, uint32(op.Operand),
+			)
 
 		case OP_INPUT:
 			panic("TODO: input is not implemented")
